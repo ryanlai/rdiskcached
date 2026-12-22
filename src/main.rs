@@ -405,7 +405,11 @@ mod store {
     }
 
     fn sub(c: &AtomicU64, n: u64) {
-        let _ = c.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+        // 不用 fetch_update：新版 Rust 已將它改名為 try_update，舊版則沒有新名稱
+        let mut cur = c.load(Relaxed);
+        while let Err(now) = c.compare_exchange_weak(cur, cur.saturating_sub(n), Relaxed, Relaxed) {
+            cur = now;
+        }
     }
 
     fn read_u64(b: &[u8]) -> Option<u64> {

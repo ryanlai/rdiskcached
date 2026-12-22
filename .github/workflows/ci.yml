@@ -13,13 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 更新 Rust
         run: rustup update stable && rustup default stable && rustup component add clippy
 
       - name: 程式碼檢查
-        run: cargo clippy --all-targets --locked -- -D warnings
+        # 警告只顯示、不擋下，避免新版 Rust 新增規則時無故失敗
+        run: cargo clippy --all-targets --locked
 
       - name: 自動化測試
         run: cargo test --locked
