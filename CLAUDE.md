@@ -51,6 +51,7 @@ PHP 相容性測試只能對測試用的 server 執行，**不可對正式環境
 - **資料不可被當成指令執行**：無法得知資料長度時要關閉連線；知道長度時要略過整段資料。
 - **`noreply` 不可有任何回應**，否則 client 之後的回應會全部錯位。
 - **Prometheus 標籤只能用固定清單**，不可使用 client 傳來的字串。
+- **log 不可寫入完整的 key**，PHP session 的 key 含有 session ID。請用 `obs::log_key()`。
 - 可能讀碟的操作要經過 `blocking()` 或 `mutate()`，不要直接在 async 中執行。
 - 正式程式碼禁止 `unwrap()` / `expect()`（clippy 會擋下），測試不受限。
 - 行為有疑問時，以原版 memcached 的實際行為為準，並實際比對。
@@ -74,7 +75,7 @@ PHP 相容性測試只能對測試用的 server 執行，**不可對正式環境
 
 ## 已知限制
 
-- 單筆資料上限 2MB（`MAX_ITEM_SIZE`，寫死在程式裡），key 上限 250 bytes。
+- 單筆資料上限由 `max_item_mb` 設定，預設 2MB，最大 16MB；key 上限 250 bytes。
 - 不支援 meta 指令（`mg`、`ms` 等）、SASL、TLS、UDP。
 - `stats items`、`stats slabs` 只回傳空清單。
 - 選用 fjall 而不是 sled：實測 sled 不歸還磁碟空間，200MB 上限長到近 2GB。不要換回去。
@@ -82,7 +83,7 @@ PHP 相容性測試只能對測試用的 server 執行，**不可對正式環境
 
 ## 待辦
 
-- [ ] 設定檔新增 `max_item_mb`，預設 2，並測試大型資料對記憶體與延遲的影響
-- [ ] 資料過大被拒絕時，log 記下 key 和大小
-- [ ] 新增 Prometheus 指標，統計資料過大被拒絕的次數
+- [x] 設定檔新增 `max_item_mb`，預設 2，並測試大型資料對記憶體與延遲的影響
+- [x] 資料過大被拒絕時，log 記下 key（只記前 8 個字元）和大小
+- [x] 新增 Prometheus 指標，統計資料過大被拒絕的次數
 - [ ] README 加上「已測試的 client」和「不支援的功能」

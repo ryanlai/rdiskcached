@@ -17,7 +17,7 @@ rDiskcached 是一款用 Rust 編寫、相容 Memcached 協定的磁碟快取伺
 * **沒有帳號密碼驗證**：只能綁定 `127.0.0.1` 或內網 IP，請勿開放到網際網路。
 * **它是快取，不是資料庫**：程式當機不會遺失已寫入的資料，但主機突然斷電時，最多可能遺失約 1 秒的寫入；超過磁碟上限時，舊資料也會被淘汰。
 * **純記憶體的 Memcached 比較快**：如果快取消失也無所謂，建議直接使用 Memcached。
-* 單筆資料上限 2MB，key 長度上限 250 bytes。
+* 單筆資料上限預設 2MB（可用 `max_item_mb` 調到 16MB），key 長度上限 250 bytes。
 
 ---
 
@@ -194,6 +194,7 @@ sudo systemctl restart rdiskcached
 
 | 參數 | 預設值 | 說明 |
 |---|---|---|
+| `max_item_mb` | `2` | 單筆資料上限（MB），可設 `1`～`16`；調高前請看下方說明 |
 | `sweep_interval_secs` | `60` | 每輪背景清理的間隔秒數，`0` = 停用 |
 | `idle_ttl_secs` | `1800` | 多久沒存取就移出記憶體，磁碟仍保留，`0` = 停用 |
 | `max_connections` | `10000` | 最大連線數，需小於 service 檔的 `LimitNOFILE` |
@@ -204,5 +205,9 @@ sudo systemctl restart rdiskcached
 | `daemonize` | `false` | 背景執行，使用 systemd 時必須為 `false` |
 
 **磁碟空間**：請預留 `max_disk_mb` 的 1.5 倍再加 512MB，例如上限 10GB 就準備約 16GB。
+
+**調高 `max_item_mb`**：資料越大，寫入越慢，也越占記憶體。以 `use_memory = 256` 在 4 核心的測試機實測，2MB 寫入約 6 毫秒，16MB 約 60 毫秒；寫入 16MB 時程序記憶體最高約 775MB，請預留足夠的記憶體。
+
+**資料過大被拒絕**：log 會記錄指令、key 的前 8 個字元與長度、資料大小（每秒最多 10 筆）。累計次數可看 Prometheus 的 `rdiskcached_store_too_large_total`，或 `stats` 的 `store_too_large`。
 
 **log 輪替**：程式不會自動輪替 log。使用 logrotate 時請加上 `copytruncate`。

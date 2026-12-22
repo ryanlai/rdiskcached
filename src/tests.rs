@@ -140,7 +140,7 @@ fn bin_req(op: u8, ext: &[u8], key: &[u8], val: &[u8], cas: u64) -> Vec<u8> {
 
 fn open_store(dir: &TempDir, max_bytes: u64) -> store::Store {
     let path = dir.0.join("db");
-    store::Store::open(path.to_str().expect("path"), 8 << 20, 0, max_bytes, Arc::new(obs::Stats::new()))
+    store::Store::open(path.to_str().expect("path"), 8 << 20, 0, max_bytes, 2 << 20, Arc::new(obs::Stats::new()))
         .expect("open store")
 }
 
@@ -163,6 +163,7 @@ fn config_defaults() {
     assert_eq!(c.metrics_ip, c.bind_ip, "metrics 預設跟隨 bind_ip，不對外開放");
     assert_eq!(c.read_timeout, None);
     assert_eq!(c.max_disk_bytes, 0);
+    assert_eq!(c.max_item_bytes, 2 << 20);
 }
 
 #[test]
@@ -175,6 +176,9 @@ fn config_options_and_errors() {
     assert!(ServerConfig::parse(&MINIMAL.replace("threads=4", "threads=0")).expect("auto").threads >= 1);
     assert!(ServerConfig::parse(&MINIMAL.replace("10.0.0.5", "localhost!")).is_err());
     assert!(ServerConfig::parse(&MINIMAL.replace("use_memory=128", "use_memory=0")).is_err());
+    let item = |mb: i64| ServerConfig::parse(&format!("{MINIMAL}max_item_mb={mb}\n")).map(|c| c.max_item_bytes);
+    assert_eq!((item(1).expect("min"), item(16).expect("max")), (1 << 20, 16 << 20));
+    assert!(item(0).is_err() && item(17).is_err() && item(-1).is_err());
     assert!(ServerConfig::parse("[rdiskcached]\n").is_err());
 }
 
@@ -326,13 +330,65 @@ fn oversized_item_is_reported_and_connection_survives() {
     let d = TempDir::new();
     let s = TestServer::start(&d, "");
     let mut c = s.client();
-    let n = config::MAX_ITEM_SIZE + 1;
+    let max = 2 << 20;
+    let n = max + 1;
     c.send("set k 0 0 3\r\nold\r\n").expect("STORED\r\n");
     c.send(format!("set k 0 0 {n}\r\n")).send(vec![b'x'; n]).send("\r\nget k\r\n")
         .expect("SERVER_ERROR object too large for cache\r\nEND\r\n");
-    let max = config::MAX_ITEM_SIZE;
     c.send(format!("set k 0 0 {max}\r\n")).send(vec![b'x'; max]).send("\r\n").expect("STORED\r\n");
     c.send("append k 0 0 1\r\ny\r\n").expect("SERVER_ERROR object too large for cache\r\n");
+    assert_eq!(c.stat("store_too_large"), 2);
+    // noreply 不回應，但仍要計數
+    c.send(format!("set k 0 0 {n} noreply\r\n")).send(vec![b'x'; n]).send("\r\nappend k 0 0 1\r\ny\r\n")
+        .expect("NOT_STORED\r\n");
+    assert_eq!(c.stat("store_too_large"), 3);
+}
+
+#[test]
+fn max_item_mb_applies_to_both_protocols() {
+    let d = TempDir::new();
+    // use_memory = 16：16MB 的資料放不進記憶體層，必須能從磁碟讀回
+    let mut s = TestServer::start(&d, "max_item_mb = 16\n");
+    let max = 16 << 20;
+    let big: Vec<u8> = (0..max).map(|i| (i % 251) as u8).collect();
+    let mut c = s.client();
+    c.send(format!("set t 0 0 {max}\r\n")).send(&big).send("\r\n").expect("STORED\r\n");
+    c.send("append t 0 0 1\r\ny\r\n").expect("SERVER_ERROR object too large for cache\r\n");
+    assert_eq!(c.bin(0x01, &[0; 8], b"b", &big, 0).status, 0);
+    assert_eq!(c.bin(0x0e, b"", b"b", b"y", 0).status, 3, "合併後超過上限");
+    assert_eq!(c.stat("store_too_large"), 2);
+    for k in [&b"t"[..], b"b"] {
+        assert!(c.bin(0x00, b"", k, b"", 0).val == big, "內容必須相同");
+    }
+    drop(c);
+    s.stop();
+
+    // 調低上限：舊資料仍可讀取，但不能再加大
+    let s = TestServer::start(&d, "max_item_mb = 1\n");
+    let mut c = s.client();
+    assert!(c.bin(0x00, b"", b"t", b"", 0).val == big);
+    c.send("append t 0 0 1\r\ny\r\n").expect("SERVER_ERROR object too large for cache\r\n");
+    assert_eq!(c.bin(0x01, &[0; 8], b"b", &big[..(1 << 20) + 1], 0).status, 3);
+    assert_eq!(c.bin(0x00, b"", b"b", b"", 0).status, 1, "set 失敗後舊值不可留著");
+}
+
+#[test]
+fn log_key_is_short_and_escaped() {
+    assert_eq!(obs::log_key(b"memc.sess.key.0123456789abcdef"), "memc.ses");
+    assert_eq!(obs::log_key(b"a\nWARN fake"), "a\\nWARN f");
+    assert_eq!(obs::log_key(b""), "");
+}
+
+#[test]
+fn pipelined_requests_after_large_item_are_kept() {
+    let d = TempDir::new();
+    let s = TestServer::start(&d, "");
+    let mut c = s.client();
+    let n = 1 << 20;
+    let mut req = format!("set k 0 0 {n}\r\n").into_bytes();
+    req.resize(req.len() + n, b'x');
+    req.extend_from_slice(b"\r\nset a 0 0 1\r\n1\r\nget a\r\n");
+    c.send(req).expect("STORED\r\nSTORED\r\nVALUE a 0 1\r\n1\r\nEND\r\n");
 }
 
 #[test]
@@ -417,7 +473,7 @@ fn binary_protocol() {
     let (a, b) = (c.bin_read(), c.bin_read());
     assert_eq!((a.op, a.val.as_slice(), b.op), (0x0d, &b"1"[..], 0x0a));
 
-    let huge = vec![0u8; config::MAX_ITEM_SIZE + 1];
+    let huge = vec![0u8; (2 << 20) + 1];
     assert_eq!(c.bin(0x01, &ext(0, 0), b"k", &huge, 0).status, 3);
     assert_eq!(c.bin(0x0b, b"", b"", b"", 0).val, version::wire_version().as_bytes());
 

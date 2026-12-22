@@ -44,8 +44,10 @@ mod config {
     use std::time::Duration;
 
     pub const DEFAULT_CONFIG_PATH: &str = "/etc/rdiskcached.conf";
-    /// 單一物件的資料上限
-    pub const MAX_ITEM_SIZE: usize = 2 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+    /// 單筆資料上限的預設值與可設定的最大值（MB）
+    const DEFAULT_ITEM_MB: usize = 2;
+    const MAX_ITEM_MB: usize = 16;
     /// Memcached 協定規定的 key 長度上限
     pub const MAX_KEY_LEN: usize = 250;
 
@@ -66,6 +68,7 @@ mod config {
 
         // 可選進階設定
         max_disk_mb:         Option<u64>, // 0 = 不限制
+        max_item_mb:         Option<usize>, // 單筆資料上限
         sweep_interval_secs: Option<u64>, // 0 = 停用背景清理
         idle_ttl_secs:       Option<u64>,
         max_connections:     Option<usize>,
@@ -86,6 +89,7 @@ mod config {
         pub threads:         usize,
         pub debug:           bool,
         pub max_disk_bytes:  u64,
+        pub max_item_bytes:  usize,
         pub sweep_interval:  Option<Duration>,
         pub idle_ttl_secs:   u64,
         pub max_connections: usize,
@@ -125,6 +129,10 @@ mod config {
             if max_connections == 0 || max_connections > 1_000_000 {
                 return Err(CacheError::Config("max_connections must be 1..=1000000".into()));
             }
+            let max_item_mb = s.max_item_mb.unwrap_or(DEFAULT_ITEM_MB);
+            if !(1..=MAX_ITEM_MB).contains(&max_item_mb) {
+                return Err(CacheError::Config(format!("max_item_mb must be 1..={MAX_ITEM_MB}")));
+            }
             let bind_ip = parse_ip("bind_ip", &s.bind_ip)?;
             let metrics_ip = match s.metrics_ip {
                 Some(ref v) => parse_ip("metrics_ip", v)?,
@@ -140,6 +148,7 @@ mod config {
                 threads:         if s.threads == 0 { num_cpus::get() } else { s.threads },
                 debug:           s.debug.unwrap_or(0) != 0,
                 max_disk_bytes:  s.max_disk_mb.unwrap_or(0).saturating_mul(1024 * 1024),
+                max_item_bytes:  max_item_mb * MIB,
                 sweep_interval:  secs(s.sweep_interval_secs.unwrap_or(60)),
                 idle_ttl_secs:   s.idle_ttl_secs.unwrap_or(1800),
                 max_connections,
@@ -224,6 +233,11 @@ mod obs {
         "other",
     ];
 
+    /// 資料過大的 log 每秒最多幾筆，避免異常的 client 寫滿磁碟
+    pub const TOO_LARGE_LOGS_PER_SEC: u64 = 10;
+    /// log 只記 key 的前幾個 bytes：PHP session 的 key 含有 session ID，不可完整寫入
+    const LOG_KEY_PREFIX: usize = 8;
+
     pub struct Stats {
         pub started:           Instant,
         pub get_hits:          AtomicU64,
@@ -235,6 +249,9 @@ mod obs {
         pub errors:            AtomicU64,
         pub evictions:         AtomicU64,
         pub reclaimed:         AtomicU64,
+        pub store_too_large:   AtomicU64,
+        /// 這一秒內被拒絕的過大資料筆數，由 publish() 每秒歸零
+        too_large_window:      AtomicU64,
         pub curr_connections:  AtomicU64,
         pub total_connections: AtomicU64,
         latency:               Vec<Histogram>,
@@ -242,6 +259,11 @@ mod obs {
 
     pub fn inc(c: &AtomicU64) {
         c.fetch_add(1, Relaxed);
+    }
+
+    /// key 的開頭，特殊字元會跳脫（二進位協定的 key 可含換行，不跳脫可偽造 log）
+    pub fn log_key(key: &[u8]) -> String {
+        key[..key.len().min(LOG_KEY_PREFIX)].escape_ascii().to_string()
     }
 
     impl Stats {
@@ -252,6 +274,7 @@ mod obs {
                 started: Instant::now(),
                 get_hits: z(), get_misses: z(), cmd_set: z(), cmd_delete: z(), cmd_touch: z(),
                 cmd_flush: z(), errors: z(), evictions: z(), reclaimed: z(),
+                store_too_large: z(), too_large_window: z(),
                 curr_connections: z(), total_connections: z(),
                 latency: COMMANDS
                     .iter()
@@ -265,6 +288,16 @@ mod obs {
             self.latency[i].record(start.elapsed().as_secs_f64());
         }
 
+        /// 資料過大被拒絕：每次都計數，log 則限制每秒筆數
+        pub fn too_large(&self, cmd: &str, key: &[u8], size: usize, limit: usize) {
+            inc(&self.store_too_large);
+            if self.too_large_window.fetch_add(1, Relaxed) < TOO_LARGE_LOGS_PER_SEC {
+                tracing::warn!(cmd, key_prefix = %log_key(key), key_len = key.len(), size, limit,
+                               "object too large, rejected");
+            }
+        }
+
+        /// 每秒呼叫一次
         pub fn publish(&self, items: u64, bytes: u64, disk_bytes: u64) {
             counter!("rdiskcached_get_hits_total").absolute(self.get_hits.load(Relaxed));
             counter!("rdiskcached_get_misses_total").absolute(self.get_misses.load(Relaxed));
@@ -272,6 +305,11 @@ mod obs {
             counter!("rdiskcached_cmd_delete_total").absolute(self.cmd_delete.load(Relaxed));
             counter!("rdiskcached_errors_total").absolute(self.errors.load(Relaxed));
             counter!("rdiskcached_evictions_total").absolute(self.evictions.load(Relaxed));
+            let skipped = self.too_large_window.swap(0, Relaxed).saturating_sub(TOO_LARGE_LOGS_PER_SEC);
+            if skipped > 0 {
+                tracing::warn!(skipped, "more oversized objects rejected, log entries suppressed");
+            }
+            counter!("rdiskcached_store_too_large_total").absolute(self.store_too_large.load(Relaxed));
             counter!("rdiskcached_reclaimed_total").absolute(self.reclaimed.load(Relaxed));
             gauge!("rdiskcached_active_connections").set(self.curr_connections.load(Relaxed) as f64);
             gauge!("rdiskcached_db_items").set(items as f64);
@@ -306,7 +344,6 @@ mod obs {
 // （cached() 除外，它只碰記憶體）。
 // ============================================================
 mod store {
-    use crate::config::MAX_ITEM_SIZE;
     use crate::error::Result;
     use crate::obs::{inc, Stats};
     use crate::time::is_expired;
@@ -374,7 +411,7 @@ mod store {
 
     #[derive(Debug, PartialEq)]
     #[allow(clippy::enum_variant_names)]
-    pub enum Stored { Ok(u64), NotStored, Exists, NotFound, TooLarge }
+    pub enum Stored { Ok(u64), NotStored, Exists, NotFound, TooLarge(usize) }
 
     #[derive(Debug, PartialEq)]
     pub enum Arith { Ok { value: u64, cas: u64 }, NotFound, NonNumeric, Exists }
@@ -394,6 +431,7 @@ mod store {
         items:        AtomicU64,
         bytes:        AtomicU64,
         max_bytes:    u64,
+        max_item:     usize,
         evict_cursor: Mutex<Option<Bytes>>,
         /// (下一個 cas, 已保留的上限)
         cas_seq:      Mutex<(u64, u64)>,
@@ -422,6 +460,7 @@ mod store {
             memory_bytes: u64,
             idle_ttl_secs: u64,
             max_bytes: u64,
+            max_item: usize,
             stats: Arc<Stats>,
         ) -> Result<Self> {
             // 記憶體預算：3/4 給 Moka，1/8 給磁碟區塊快取，1/8 給寫入緩衝
@@ -485,6 +524,7 @@ mod store {
                 items: AtomicU64::new(items),
                 bytes: AtomicU64::new(bytes),
                 max_bytes,
+                max_item,
                 evict_cursor: Mutex::new(None),
                 cas_seq: Mutex::new((cas_start, cas_start)),
                 stats,
@@ -494,6 +534,8 @@ mod store {
         pub fn items(&self) -> u64 { self.items.load(Relaxed) }
         pub fn bytes(&self) -> u64 { self.bytes.load(Relaxed) }
         pub fn max_bytes(&self) -> u64 { self.max_bytes }
+        /// 單筆資料上限（bytes）
+        pub fn max_item(&self) -> usize { self.max_item }
 
         fn guard(&self, key: &[u8]) -> MutexGuard<'_, ()> {
             lock(&self.stripes[self.hasher.hash_one(key) as usize % STRIPES])
@@ -611,8 +653,9 @@ mod store {
                         Item::build(flags, exptime, cas, &[data])
                     }
                     (Mode::Append | Mode::Prepend, Some(c)) => {
-                        if c.data().len() + data.len() > MAX_ITEM_SIZE {
-                            return Ok(Stored::TooLarge);
+                        let size = c.data().len() + data.len();
+                        if size > self.max_item {
+                            return Ok(Stored::TooLarge(size));
                         }
                         let parts = if mode == Mode::Append { [c.data(), data] } else { [data, c.data()] };
                         Item::build(c.flags(), c.exptime(), cas, &parts)
@@ -800,7 +843,6 @@ mod store {
 // mod protocol — 連線處理與兩種協定共用的部分
 // ============================================================
 mod protocol {
-    use crate::config::MAX_ITEM_SIZE;
     use crate::error::{CacheError, Result};
     use crate::obs::inc;
     use crate::store::{Item, Store};
@@ -813,6 +855,12 @@ mod protocol {
 
     const OUT_FLUSH: usize = 64 * 1024;
     const READ_CHUNK: usize = 16 * 1024;
+    /// 每次最多預先配置的讀取空間：只憑 client 宣告的長度，不該占用大量記憶體
+    const MAX_RESERVE: usize = 2 * 1024 * 1024;
+    /// 請求超過此大小時，處理完就釋放緩衝區，避免閒置的持久連線占住記憶體
+    const RELEASE_OVER: usize = 256 * 1024;
+    /// 寫入超過此大小時，不在 async 執行緒上直接執行
+    const BLOCKING_OVER: usize = 256 * 1024;
     const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// 處理一個請求後的結果
@@ -870,6 +918,10 @@ mod protocol {
                             need = 1;
                             skip = n.saturating_sub(buf.len());
                             buf.advance(n.min(buf.len()));
+                            if n > RELEASE_OVER && buf.len() <= READ_CHUNK {
+                                let rest = std::mem::replace(&mut buf, BytesMut::with_capacity(READ_CHUNK));
+                                buf.extend_from_slice(&rest);
+                            }
                             self.flush_if_large().await?;
                         }
                         Step::Close => return self.flush().await,
@@ -877,7 +929,7 @@ mod protocol {
                 }
                 self.flush().await?;
 
-                buf.reserve(need.saturating_sub(buf.len()).clamp(READ_CHUNK, MAX_ITEM_SIZE));
+                buf.reserve(need.saturating_sub(buf.len()).clamp(READ_CHUNK, MAX_RESERVE));
                 let n = tokio::select! {
                     r = read_some(&mut self.sock, &mut buf, self.read_timeout) => r?,
                     _ = self.shutdown.wait_for(|s| *s) => return Ok(()),
@@ -918,9 +970,18 @@ mod protocol {
             if self.store.in_memory(key) { f(&self.store) } else { blocking(|| f(&self.store)) }
         }
 
+        /// 寫入資料。大型資料光是寫日誌就要數十毫秒，一律以 blocking() 執行
+        pub(crate) fn mutate_with<R>(&self, key: &[u8], data: &[u8], f: impl FnOnce(&Store) -> R) -> R {
+            if data.len() > BLOCKING_OVER { blocking(|| f(&self.store)) } else { self.mutate(key, f) }
+        }
+
         pub(crate) fn count_get(&self, hit: bool) {
             let s = &self.store.stats;
             inc(if hit { &s.get_hits } else { &s.get_misses });
+        }
+
+        pub(crate) fn too_large(&self, cmd: &str, key: &[u8], size: usize) {
+            self.store.stats.too_large(cmd, key, size, self.store.max_item());
         }
 
         pub(crate) fn storage_error(&self, cmd: &str, e: &CacheError) {
@@ -972,6 +1033,7 @@ mod protocol {
                 ("limit_maxbytes", st.max_bytes().to_string()),
                 ("evictions", s.evictions.load(Relaxed).to_string()),
                 ("reclaimed", s.reclaimed.load(Relaxed).to_string()),
+                ("store_too_large", s.store_too_large.load(Relaxed).to_string()),
                 ("threads", self.threads.to_string()),
             ]
         }
@@ -991,7 +1053,7 @@ mod protocol {
 // mod text — Memcached 文字協定
 // ============================================================
 mod text {
-    use crate::config::{MAX_ITEM_SIZE, MAX_KEY_LEN};
+    use crate::config::MAX_KEY_LEN;
     use crate::error::Result;
     use crate::obs::inc;
     use crate::protocol::{Conn, Step};
@@ -1173,7 +1235,8 @@ mod text {
                 return Step::Done(total);
             };
             let key = a[1];
-            if len > MAX_ITEM_SIZE {
+            if len > self.store.max_item() {
+                self.too_large(cmd, key, len);
                 // 新值存不進去時舊值也不該留著（與 memcached 相同）
                 if cmd == "set" {
                     if let Err(e) = self.mutate(key, |s| s.delete(key, 0)) {
@@ -1201,13 +1264,13 @@ mod text {
             inc(&self.store.stats.cmd_set);
             // cas unique 0 不會被發出，因此一定不相符
             let cas = if is_cas && cas == 0 { u64::MAX } else { cas };
-            let r = self.mutate(key, |s| s.store(mode, key, flags, absolute_exptime(exp), data, cas));
+            let r = self.mutate_with(key, data, |s| s.store(mode, key, flags, absolute_exptime(exp), data, cas));
             let reply: &[u8] = match r {
                 Ok(Stored::Ok(_)) => b"STORED\r\n",
                 Ok(Stored::NotStored) => b"NOT_STORED\r\n",
                 Ok(Stored::Exists) => b"EXISTS\r\n",
                 Ok(Stored::NotFound) => b"NOT_FOUND\r\n",
-                Ok(Stored::TooLarge) => TOO_LARGE,
+                Ok(Stored::TooLarge(size)) => { self.too_large(cmd, key, size); TOO_LARGE }
                 Err(e) => { self.storage_error(cmd, &e); STORAGE_FAIL }
             };
             self.out.extend_from_slice(reply);
@@ -1305,7 +1368,7 @@ mod text {
 // increment() 帶初始值也只有此協定支援。
 // ============================================================
 mod binary {
-    use crate::config::{MAX_ITEM_SIZE, MAX_KEY_LEN};
+    use crate::config::MAX_KEY_LEN;
     use crate::error::{CacheError, Result};
     use crate::obs::inc;
     use crate::protocol::{Conn, Step};
@@ -1421,7 +1484,8 @@ mod binary {
             }
             let ext = &buf[HEADER..HEADER + extlen];
             let key = &buf[HEADER + extlen..HEADER + extlen + keylen];
-            if vallen > MAX_ITEM_SIZE {
+            if vallen > self.store.max_item() {
+                self.too_large(name(op), key, vallen);
                 if op == 0x01 && !key.is_empty() {
                     if let Err(e) = self.mutate(key, |s| s.delete(key, 0)) {
                         self.storage_error("set", &e);
@@ -1510,7 +1574,7 @@ mod binary {
                     };
                     let (flags, exp) = if ext.len() == 8 { (be32(ext), exp_at(4)) } else { (0, 0) };
                     inc(&self.store.stats.cmd_set);
-                    let r = self.mutate(key, |s| s.store(mode, key, flags, exp, val, cas))?;
+                    let r = self.mutate_with(key, val, |s| s.store(mode, key, flags, exp, val, cas))?;
                     let status = match r {
                         Stored::Ok(new_cas) => {
                             if !quiet { respond(&mut self.out, req, OK, new_cas, b"", b"", b""); }
@@ -1521,7 +1585,7 @@ mod binary {
                         Stored::NotStored => NOT_STORED,
                         Stored::Exists => EXISTS,
                         Stored::NotFound => NOT_FOUND,
-                        Stored::TooLarge => TOO_LARGE,
+                        Stored::TooLarge(size) => { self.too_large(name(op), key, size); TOO_LARGE }
                     };
                     respond(&mut self.out, req, status, 0, b"", b"", message(status));
                 }
@@ -1633,6 +1697,7 @@ mod server {
                 cfg.memory_mb as u64 * 1024 * 1024,
                 cfg.idle_ttl_secs,
                 cfg.max_disk_bytes,
+                cfg.max_item_bytes,
                 Arc::new(Stats::new()),
             )?);
 
@@ -1651,7 +1716,8 @@ mod server {
             }
             info!(%addr, version = crate::version::VERSION, threads = cfg.threads,
                   listeners = listeners.len(), max_connections = cfg.max_connections,
-                  max_disk_bytes = cfg.max_disk_bytes, items = store.items(), "rdiskcached ready");
+                  max_disk_bytes = cfg.max_disk_bytes, max_item_bytes = cfg.max_item_bytes,
+                  items = store.items(), "rdiskcached ready");
             Ok(Self { cfg, store, listeners, addr })
         }
 
