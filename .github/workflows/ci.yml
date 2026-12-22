@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 更新 Rust
+        run: rustup update stable && rustup default stable && rustup component add clippy
+
+      - name: 程式碼檢查
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: 自動化測試
+        run: cargo test --locked
+
+      - name: 編譯
+        run: cargo build --release --locked
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: memcached, memcache
+
+      - name: PHP extension 相容性測試
+        run: |
+          cat > ci.conf <<EOF
+          [rdiskcached]
+          db_path = "$RUNNER_TEMP/rdiskcached-db"
+          use_memory = 64
+          bind_ip = "127.0.0.1"
+          listen_port = 11299
+          threads = 0
+          metrics_port = 0
+          EOF
+          ./target/release/rdiskcached ci.conf &
+          trap 'kill $!' EXIT
+          timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/11299) 2>/dev/null; do sleep 0.2; done'
+          php -m | grep -x memcached
+          php -m | grep -x memcache
+          php tests/php_compat.php 127.0.0.1 11299

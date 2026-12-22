@@ -1,0 +1,44 @@
+[package]
+name        = "rdiskcached"
+# 日期版號：年.月日.當日序號（月日開頭的 0 省略，例如 1 月 5 日為 27.105.1）
+version     = "26.1222.1"
+edition     = "2021"
+description = "Memcached-compatible disk-backed cache server"
+
+[dependencies]
+tokio        = { version = "1",    features = ["full"] }
+bytes        = "1"
+moka         = { version = "0.12", features = ["sync"] }
+fjall        = "3"
+memchr       = "2"
+socket2      = { version = "0.5",  features = ["all"] }
+daemonize    = "0.5"
+num_cpus     = "1"
+thiserror    = "1"
+
+toml         = "0.8"
+serde        = { version = "1", features = ["derive"] }
+
+tracing                     = "0.1"
+tracing-subscriber          = { version = "0.3", features = ["env-filter", "json"] }
+metrics                     = "0.23"
+metrics-exporter-prometheus = "0.15"
+
+[dev-dependencies]
+criterion  = { version = "0.5", features = ["async_tokio"] }
+
+[[bin]]
+name  = "rdiskcached"
+path  = "src/main.rs"
+bench = false
+
+[[bench]]
+name    = "throughput"
+harness = false
+
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+panic         = "abort"
+strip         = "symbols"
